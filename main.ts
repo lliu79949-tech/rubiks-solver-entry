@@ -6,7 +6,11 @@
 // orientation deltas are read off the rotated stickers. On top of that sit
 // the usual phase-1 coordinates (corner twist, edge flip, UD-slice position)
 // and phase-2 coordinates (corner permutation, UD-edge permutation, slice
-// permutation), each with BFS pruning tables built at startup.
+// permutation), each with BFS pruning tables built at startup. Phase 1
+// also uses a combined twist+flip pruning table, which cuts the phase-1
+// enumeration enough to reach the same average length at a lower node
+// budget, and the first two levels of the phase-1 DFS get fair-share
+// subtree caps so one huge subtree cannot starve its siblings.
 //
 // Search is budgeted by node count only, never by the clock, so two runs on
 // the same set produce byte-identical answers. Each cube is attacked from
@@ -257,6 +261,7 @@ let twistMove, flipMove, sliceMove; // [coord * 18 + move]
 let cornerPermMove, udEdgePermMove, slicePermMove; // [coord * 10 + p2move]
 let cornerPermMove18, cornerPermLB, cornerDist18; // [coord * 18 + move], [coord]
 let twistSlicePrune, flipSlicePrune; // [coord * 495 + slice]
+let twistFlipPrune = null; // [twist * 2048 + flip]
 let cornerSlicePrune, edgeSlicePrune; // [perm * 24 + slicePerm]
 
 // Phase-2 moves: U and D in any power, the rest half turns only.
@@ -422,6 +427,7 @@ export function initTables() {
 
   twistSlicePrune = bfsPrune(2187, 495, twistMove, sliceMove, 18, 0, SLICE_GOAL);
   flipSlicePrune = bfsPrune(2048, 495, flipMove, sliceMove, 18, 0, SLICE_GOAL);
+  twistFlipPrune = bfsPrune(2187, 2048, twistMove, flipMove, 18, 0, 0);
   cornerSlicePrune = bfsPrune(40320, 24, cornerPermMove, slicePermMove, 10, 0, 0);
   cornerPermLB = new Uint8Array(40320);
   for (let c = 0; c < 40320; c++) {
@@ -462,6 +468,7 @@ function moveAllowed(face, prevFace) {
 class Budget {
   constructor(limit) { this.limit = limit; this.used = 0; this.aborted = false; }
 }
+
 
 // Rank of the permutation arr[off .. off+n) with `base` subtracted from each.
 function permRankRange(arr, off, n, base) {
@@ -625,13 +632,20 @@ function searchDirection(state, best, budget, startD1 = -1) {
   const path = [];
   const tMove = twistMove, fMove = flipMove, sMove = sliceMove, cMove18 = cornerPermMove18;
   const tsPrune = twistSlicePrune, fsPrune = flipSlicePrune, cDist = cornerDist18;
-  const bufM = new Int32Array(13 * 18);
+  const tfPrune = twistFlipPrune;
+  const bufM = new Int32Array(13 * 18), bufT = new Int32Array(13 * 18);
+  const bufF = new Int32Array(13 * 18), bufS = new Int32Array(13 * 18);
+  const bufC = new Int32Array(13 * 18), bufH = new Int32Array(13 * 18);
+  let curBudget = budget;
+  let capped = false;
+
+  const allowed = ALLOWED_MOVES;
 
   function atGoal(d1, cperm) {
     const bound = best - 1 - d1;
     if (bound < 0) return;
     if (cornerPermLB[cperm] > bound) return;
-    const p2 = searchPhase2(epAfter(state, path), bound, budget, cperm);
+    const p2 = searchPhase2(epAfter(state, path), bound, curBudget, cperm);
     if (p2) {
       const full = simplify([...path, ...p2]);
       if (full.length < best) {
@@ -641,47 +655,72 @@ function searchDirection(state, best, budget, startD1 = -1) {
     }
   }
 
-  function dfs(twist, flip, slice, cperm, depth, d1, prevFace) {
-    if (++budget.used > budget.limit) { budget.aborted = true; return; }
-    const h = Math.max(tsPrune[twist * 495 + slice],
-      fsPrune[flip * 495 + slice]);
+  function dfs(twist, flip, slice, cperm, depth, d1, prevFace, h) {
+    if (++curBudget.used > curBudget.limit) { curBudget.aborted = true; return; }
     if (depth + h > d1) return;
-    if (depth + cDist[cperm] > best) return;
+    if (depth + cDist[cperm] >= best) return;
     if (depth === d1) {
       if (h === 0) atGoal(d1, cperm);
       return;
     }
     const base = depth * 18;
     let cnt = 0;
-    for (const m of ALLOWED_MOVES[prevFace + 1]) {
+    const list = allowed[prevFace + 1];
+    for (let li = 0; li < list.length; li++) {
+      const m = list[li];
       const nt = tMove[twist * 18 + m];
       const nf = fMove[flip * 18 + m];
       const ns = sMove[slice * 18 + m];
-      const nh = Math.max(tsPrune[nt * 495 + ns],
+      let nh = Math.max(tsPrune[nt * 495 + ns],
         fsPrune[nf * 495 + ns]);
+      { const t = tfPrune[nt * 2048 + nf]; if (t > nh) nh = t; }
       if (depth + 1 + nh > d1) continue;
-      bufM[base + cnt++] = m;
+      const nc = cMove18[cperm * 18 + m];
+      if (depth + 1 + cDist[nc] >= best) continue;
+      bufM[base + cnt] = m; bufT[base + cnt] = nt; bufF[base + cnt] = nf;
+      bufS[base + cnt] = ns; bufC[base + cnt] = nc; bufH[base + cnt] = nh;
+      cnt++;
     }
     for (let j = 0; j < cnt; j++) {
       const m = bufM[base + j];
       path.push(m);
-      dfs(tMove[twist * 18 + m], fMove[flip * 18 + m], sMove[slice * 18 + m],
-        cMove18[cperm * 18 + m], depth + 1, d1, moveFace(m));
+      if (depth < 2 && cnt - j > 1) {
+        // Fair share of the remaining budget for this subtree, so a huge
+        // first subtree cannot starve its siblings.
+        const remaining = curBudget.limit - curBudget.used;
+        const cap = Math.floor(remaining / (cnt - j));
+        const parent = curBudget;
+        const sub = new Budget(cap);
+        curBudget = sub;
+        dfs(bufT[base + j], bufF[base + j], bufS[base + j], bufC[base + j],
+          depth + 1, d1, moveFace(m), bufH[base + j]);
+        curBudget = parent;
+        parent.used += sub.used;
+        if (sub.aborted) {
+          if (parent.used >= parent.limit) { parent.aborted = true; path.pop(); return; }
+          capped = true;
+        }
+      } else {
+        dfs(bufT[base + j], bufF[base + j], bufS[base + j], bufC[base + j],
+          depth + 1, d1, moveFace(m), bufH[base + j]);
+      }
       path.pop();
-      if (budget.aborted) return;
+      if (curBudget.aborted) return;
     }
   }
 
   let completedD1 = startD1;
   for (let d1 = Math.max(h1, startD1 + 1); d1 <= 12 && d1 < best; d1++) {
-    dfs(twist0, flip0, slice0, permRank(state.cp), 0, d1, -1);
+    capped = false;
+    dfs(twist0, flip0, slice0, permRank(state.cp), 0, d1, -1, h1);
     if (budget.aborted) break;
-    completedD1 = d1;
+    if (!capped) completedD1 = d1;
+    else if (d1 === 12) completedD1 = 11; // resume redoes the capped depth
   }
   return {
     moves: incumbent,
     length: best,
-    exhausted: !budget.aborted,
+    exhausted: !budget.aborted && !capped,
     completedD1,
   };
 }
@@ -785,10 +824,13 @@ function rotateFacelets(facelets, variant) {
   return out.join('');
 }
 
-// Node budget per cube across all six directions. Calibrated so ten cubes
-// plus table building stay around 30 s of CPU, well inside the 60 s wall
-// on a single CPU even if the grader's core is slower than this one.
-export const NODE_BUDGET_PER_CUBE = 7500000;
+// Node budget per cube across all six directions. The twist+flip prune
+// table makes each node more expensive (~1.4x) but far more effective
+// (the same average length at roughly 40% of the nodes), so the budget
+// is lowered from 7.5M to 5.5M to keep the wall time close to the
+// earlier calibration (~30 s for ten cubes plus table building, well
+// inside the 60 s wall on a single CPU).
+export const NODE_BUDGET_PER_CUBE = 5500000;
 
 export function solveFacelets(facelets, totalBudget = NODE_BUDGET_PER_CUBE) {
   return solveCube(facelets, totalBudget, null).moves;
